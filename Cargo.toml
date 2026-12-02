@@ -1,0 +1,45 @@
+[package]
+name = "engine"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+# Keep the PeSTO totals up to date in make/unmake instead of recounting the
+# board in evaluate().
+#
+# Whether this wins depends entirely on how often make/unmake runs relative to
+# evaluate, and that changed completely when move generation stopped using
+# make/unmake as a legality filter. Measured at fixed depth, identical nodes:
+#
+#                      from-scratch   incremental
+#   old movegen (make/unmake filter, ~35 make/unmake per node)
+#     startpos               394 ms        444 ms   incremental loses
+#     middlegame            6394 ms       6848 ms   incremental loses
+#
+#   legal movegen (~1 make/unmake per node)
+#     startpos               165 ms        147 ms   incremental wins
+#     middlegame            2915 ms       2922 ms   a wash
+#
+# So it is on: never slower now, and it scales better as evaluation grows,
+# since anything added to it is paid once per move rather than once per node.
+default = ["incremental-eval", "positional-eval"]
+incremental-eval = []
+
+# Pawn structure, mobility, rook files, bishop pair and king shelter, on top
+# of the piece-square tables. Off, the evaluation is plain PeSTO. Kept as a
+# flag so the two can be played against each other:
+#   cargo build --release --no-default-features --features incremental-eval
+positional-eval = []
+
+# Evaluate with a neural network (src/nnue.rs) instead of the hand-written
+# terms. The network is nets/default.nnue, built into the executable. Off
+# by default until a network beats the hand-written evaluation in a match.
+#   cargo build --release --features nnue
+nnue = []
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
