@@ -11,8 +11,15 @@ cargo run --release -- perft    # full perft suite with timings
 cargo run --release -- bench    # raw movegen speed from the start position
 cargo run --release             # UCI mode
 cargo run --release -- datagen data.txt 10000 2 5000   # self-play training data
-cargo test --release --features nnue                   # the network's tests
-cargo run --release --features nnue -- train data.txt net.nnue 10 2   # train a network
+cargo run --release -- train data.txt net.nnue 40 2     # train a network
+```
+
+Since 0.2.0 the engine evaluates with the neural network in
+`nets/default.nnue`, built into the executable. The hand-written evaluation
+is still in the code, for comparison:
+
+```
+cargo build --release --no-default-features --features incremental-eval,positional-eval
 ```
 
 In UCI mode the engine declares `Hash`, `Threads` and `Move Overhead`. Only
@@ -574,7 +581,7 @@ worth more than the code.
 | "Improving" heuristic (prune and reduce more when the position got worse) | 1035 | 314 / 402 / 319 | −2 ± 17 | Searched 40% fewer nodes but played no better: the extra pruning cost about what the extra depth gained |
 | Countermove heuristic (order the move that last refuted the opponent's move just after the killers), tested on top of IIR | 861 | 220 / 422 / 219 | +0 ± 17 | Barely changed the tree (+1% nodes at depth 9); the killers and history already find most of those moves. Removed from the code |
 
-## NNUE (in progress)
+## NNUE
 
 The hand-written evaluation is a few dozen numbers chosen by people. NNUE
 replaces it with a small neural network trained on the engine's own games,
@@ -696,6 +703,25 @@ about −330 Elo, and stopped there. It was there to prove the pipeline:
 27 games without a crash, an illegal move or a loss on time, so the next
 match will be about the network and nothing else.
 
+**The full network (0.2.0).** Self-play went on to 11 687 900 positions
+(134 000 games, every line usable). Forty passes over them took 46 minutes
+on two threads; the loss on the held-out positions fell for the whole run
+and ended level with the training loss (0.00585 against 0.00570), so the
+network learned the positions' value rather than memorising them.
+
+| Position | Pilot | Full network |
+| --- | --- | --- |
+| Start position | +0.3 | +0.2 |
+| White a queen up | +13.5 | +12.1 |
+| Same, black to move | −13.0 | −11.7 |
+| White a knight up | +4.9 | +4.9 |
+| King and rook against king | +4.1 | +6.4 |
+
+Against the hand-written evaluation (Shahmat 0.1.0), SPRT at 10+0.1:
+**+30 =12 −5 in 47 games, +206 ± 114 Elo**, no losses on time. It is the
+largest gain any single change has made, and settled in fewer games than any
+other test. The network became the default in 0.2.0.
+
 ## Roadmap to 2500
 
 Done: alpha-beta, quiescence, iterative deepening, transposition table, move
@@ -703,14 +729,15 @@ ordering, PeSTO evaluation kept incrementally, adaptive time management, legal m
 generation without make/unmake filtering, principal variation search, null move
 pruning, late move reductions, aspiration windows, Lazy SMP, static exchange
 evaluation, reverse futility pruning, futility and late move pruning, history
-kept between moves, and the table in quiescence.
+kept between moves, and the table in quiescence, and an NNUE evaluation trained on the
+engine's own games (0.2.0).
 
 Next, roughly in order of Elo per hour of work:
 
-1. **NNUE** — finish ten million positions, train on them, build the
-   network into the executable, and SPRT it against the hand-written
-   evaluation.
-   See the section above.
+1. **A bigger network, more data.** The first network has 128 hidden
+   units and saw 11.7M positions. Generating data with the network itself,
+   instead of the hand-written evaluation, and widening the hidden layer
+   are the usual next steps.
 2. **More cores.** Lazy SMP is implemented but idle on a two-core machine.
    Running the bot on a server with four or more real cores is the cheapest
    remaining Elo, and needs no code at all — just `Threads` set higher.

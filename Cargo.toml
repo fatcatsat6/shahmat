@@ -1,6 +1,6 @@
 [package]
 name = "engine"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 
 [features]
@@ -22,7 +22,7 @@ edition = "2021"
 #
 # So it is on: never slower now, and it scales better as evaluation grows,
 # since anything added to it is paid once per move rather than once per node.
-default = ["incremental-eval", "positional-eval"]
+default = ["incremental-eval", "positional-eval", "nnue"]
 incremental-eval = []
 
 # Pawn structure, mobility, rook files, bishop pair and king shelter, on top
@@ -32,9 +32,11 @@ incremental-eval = []
 positional-eval = []
 
 # Evaluate with a neural network (src/nnue.rs) instead of the hand-written
-# terms. The network is nets/default.nnue, built into the executable. Off
-# by default until a network beats the hand-written evaluation in a match.
-#   cargo build --release --features nnue
+# terms. The network is nets/default.nnue, built into the executable. On by
+# default since 0.2.0: trained on 11.7M self-play positions, it beat the
+# hand-written evaluation by about +206 Elo (+30 =12 -5, SPRT at 10+0.1).
+# The hand-written evaluation is still there to build and compare against:
+#   cargo build --release --no-default-features --features incremental-eval,positional-eval
 nnue = []
 
 [dependencies]
