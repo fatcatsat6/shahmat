@@ -577,7 +577,7 @@ pub fn traced_eval(t: &Trace, mg_w: &[f64; N_FEATURES], eg_w: &[f64; N_FEATURES]
 /// The per-colour totals are maintained incrementally by make/unmake, so this
 /// is a few arithmetic operations rather than a walk over 32 pieces. Since
 /// evaluation runs at nearly every node, that difference is most of the cost.
-#[cfg(feature = "incremental-eval")]
+#[cfg(all(feature = "incremental-eval", not(feature = "nnue")))]
 pub fn hand_crafted(pos: &Position) -> i32 {
     let us = pos.side_to_move();
     let them = us.flip();
@@ -594,7 +594,7 @@ pub fn hand_crafted(pos: &Position) -> i32 {
     (mg * phase + eg * (TOTAL_PHASE - phase)) / TOTAL_PHASE
 }
 
-#[cfg(not(feature = "incremental-eval"))]
+#[cfg(any(not(feature = "incremental-eval"), feature = "nnue"))]
 pub fn hand_crafted(pos: &Position) -> i32 {
     evaluate_from_scratch(pos)
 }
@@ -805,7 +805,7 @@ mod tests {
     /// The incremental totals are only trustworthy if they match a full
     /// recount at every reachable position. Anything that makes or unmakes a
     /// move asymmetrically would show up here as drift.
-    #[cfg(feature = "incremental-eval")]
+    #[cfg(all(feature = "incremental-eval", not(feature = "nnue")))]
     #[test]
     fn incremental_totals_never_drift() {
         use crate::movegen::generate_legal;

@@ -1,7 +1,9 @@
 # Shahmat
 
-A chess engine written from scratch in Rust, aiming at roughly 2500 CCRL.
-It plays on Lichess as SHAHMATBOT.
+A chess engine written from scratch in Rust. Version 0.2.0 is rated
+[2894 on the CCRL Blitz list](https://computerchess.org.uk/ccrl/404/cgi/compare_engines.cgi?family=Shahmat)
+(±24, December 2026); 0.3.0 is not rated yet. It plays on Lichess as
+SHAHMATBOT.
 
 ## Running it
 
@@ -50,8 +52,9 @@ RUSTFLAGS="-C target-cpu=x86-64-v2" cargo build --release   # SSE4.2 + POPCNT, ~
 RUSTFLAGS="-C target-cpu=x86-64" cargo build --release      # any 64-bit CPU
 ```
 
-The v2 build is about 3-8% faster here. Either one depends only on Windows'
-own DLLs.
+Since 0.3.0 the two run at about the same speed: the network code checks for
+AVX2 when it starts and uses it where the processor has it, whichever build
+it is in. Either one depends only on Windows' own DLLs.
 
 ## What is here
 
@@ -68,7 +71,7 @@ own DLLs.
 | `search.rs` | Alpha-beta, quiescence, transposition table, time management |
 | `see.rs` | Static exchange evaluation: what a capture wins once every recapture is played out |
 | `tune.rs` | Texel tuning of the hand-written evaluation's weights |
-| `nnue.rs` | The neural network evaluation, behind the `nnue` feature (no trained network built in yet) |
+| `nnue.rs` | The neural network evaluation, behind the `nnue` feature, on by default |
 | `datagen.rs` | Self-play games that write training positions for the network |
 | `train.rs` | Trains the network on the CPU, behind the `nnue` feature |
 
@@ -156,7 +159,8 @@ a table entry plus an XOR.
 
 **The totals are incremental.** `Position` keeps running middlegame, endgame
 and phase totals, updated by `put_piece` and `remove_piece`, so `evaluate` is a
-subtraction rather than a walk over 32 pieces.
+subtraction rather than a walk over 32 pieces. (Since 0.3.0 only in builds
+without the network, which never reads them.)
 
 Whether that is actually faster turned out to depend entirely on something
 else. While move generation filtered by make/unmake, `put_piece` ran about 35
@@ -278,7 +282,7 @@ At each node, `negamax` does alpha-beta with:
   when the best move comes first, so moves are tried in this order: the table's
   move, captures by MVV-LVA, promotions, killers (quiet moves that caused a
   cutoff at the same ply elsewhere), then history (moves that have caused
-  cutoffs anywhere, decayed between searches).
+  cutoffs elsewhere, decayed between searches; see "Better move history").
 - **Check extension** — never evaluate a position where the king is attacked;
   search one ply deeper instead.
 - **Principal variation search** — move ordering has already guessed the best
@@ -481,6 +485,26 @@ after 173 games, while the table in quiescence needed 1 347 to separate a
 small real gain from zero. Elo across steps adds up only roughly, since each
 build was measured against its predecessor and not against a fixed opponent.
 
+### Better move history (0.3.0)
+
+The history table only ever went up: a move that caused a cutoff gained
+points, and one that was tried and failed lost nothing. So a move tried often
+could climb past one that was tried rarely but worked. Three changes:
+
+- **Penalties.** When a quiet move causes a cutoff, the quiet moves searched
+  before it are marked down by the same amount. Each step shrinks as an entry
+  nears its limit, so old evidence fades as new evidence arrives.
+- **By side.** White and black no longer share entries.
+- **Replies.** A second table is indexed by the opponent's last move and the
+  answer to it, since a move is often good because of what was just played.
+
+Moves are also scored once each before sorting. The sort used to work a
+score out again at every comparison, and a capture's needs a full static
+exchange.
+
+At 40 000 nodes a move: **+23 =21 −4 in 48 games, +145 ± 83 Elo**. A match
+that short tends to overstate the gain.
+
 ### Time management
 
 The engine used to give each move one deadline, a twentieth of the clock plus
@@ -523,6 +547,14 @@ time. Against the previous build at 10+0.1:
 The two losses on time came from a harness that holds back only 20 ms for
 itself on a machine also running the bot. On Lichess the engine keeps 100 ms
 and lichess-bot another 2 seconds for the network.
+
+**Clock fix (0.3.0).** On Lichess the bot kept ending games with far less time
+than its opponent. The soft limit is checked only between iterations, and the
+one running when it passes may finish, so a typical move took 1.33 times its
+share. Stopping at 0.7 of the share makes a move take about what it was given.
+At 10+0.1 that scored **+68 =171 −40 in 279 games, +35 ± 26 Elo**. On Lichess,
+over 28 games against 427 before, the typical time left at the end went from
+6% to 15%, and no game was lost on time.
 
 ### Lazy SMP
 
@@ -580,6 +612,9 @@ worth more than the code.
 | Texel-tuned evaluation weights | 141 | 34 / 48 / 59 | −62 ± 46 | Fitted on too few games, played at a shallow depth; the error on held-out positions fell only 2.2% |
 | "Improving" heuristic (prune and reduce more when the position got worse) | 1035 | 314 / 402 / 319 | −2 ± 17 | Searched 40% fewer nodes but played no better: the extra pruning cost about what the extra depth gained |
 | Countermove heuristic (order the move that last refuted the opponent's move just after the killers), tested on top of IIR | 861 | 220 / 422 / 219 | +0 ± 17 | Barely changed the tree (+1% nodes at depth 9); the killers and history already find most of those moves. Removed from the code |
+| Smarter reductions (adjusted by history, by a worsening position and on the principal variation) | 151 | 26 / 86 / 39 | −30 ± 36 | Tested as one bundle, so one part alone might still work |
+| Singular extensions (from depth 7) with multicut | 617 | 121 / 372 / 124 | −2 ± 17 | The extra searches cost about what they gained |
+| Singular extensions, more selective (from depth 9) | 544 | 110 / 319 / 115 | −3 ± 19 | Cheaper, and still no gain |
 
 ## NNUE
 
@@ -589,7 +624,7 @@ and in every engine that has made the switch it has been the largest single
 gain, typically 100 to 200 Elo for a first small network.
 
 **The network** (`nnue.rs`) has 768 inputs, one per (colour, piece type,
-square), a hidden layer of 128 computed twice — once from each side's point
+square), a hidden layer of 256 (128 before 0.3.0) computed twice — once from each side's point
 of view, with the board flipped for black — and one output, the score. The
 activation is SCReLU, clipped to [0, 1] and squared. Weights are 16-bit
 integers in the layout the `bullet` trainer saves, so a network trained
@@ -597,9 +632,8 @@ there would load as it is; the engine's own trainer writes the same layout.
 
 **The incremental part** is what makes it fast enough. The hidden layer
 before activation, the accumulator, is a sum of one weight column per piece
-on the board, so moving a piece subtracts one column and adds another. It is
-kept up to date in `put_piece` and `remove_piece`, the same two functions
-that already keep the PeSTO totals, so make and unmake needed no changes.
+on the board, so moving a piece subtracts one column and adds another. How
+that is done changed in 0.3.0; see "Faster network code" below.
 
 It is tested before any training, because the bookkeeping must be right
 whatever the weights are:
@@ -720,25 +754,46 @@ network learned the positions' value rather than memorising them.
 Against the hand-written evaluation (Shahmat 0.1.0), SPRT at 10+0.1:
 **+30 =12 −5 in 47 games, +206 ± 114 Elo**, no losses on time. It is the
 largest gain any single change has made, and settled in fewer games than any
-other test. The network became the default in 0.2.0.
+other test up to then. The network became the default in 0.2.0.
 
-## Roadmap to 2500
+**A bigger network (0.3.0).** The hidden layer doubled to 256, and 6.1 million
+more positions came from games the 0.2.0 network played against itself, for
+17.8 million in all. Forty passes took 83 minutes (loss 0.00596 on the
+held-out positions, 0.00571 in training). Against 0.2.0 at 10+0.1:
+**+181 =197 −135 in 513 games, +31 ± 24 Elo**, even though the wider layer
+made it slower.
+
+**Faster network code (0.3.0).** Four changes that do not alter a single
+score, so the search visits exactly the same nodes:
+
+* the accumulator is updated only when a position is actually evaluated:
+  making a move just writes down what changed, and unmaking it drops the note;
+* a move's additions and subtractions are applied in one pass, not one each;
+* the output layer is summed in 16-bit arithmetic when the weights are small
+  enough for that to be exact, and in 64-bit otherwise;
+* AVX2 instructions are used when the processor has them, checked at run time.
+
+On this laptop that took it from 396 000 to 739 000 nodes per CPU-second
+(+87%), or +58% without AVX2. At 10+0.1: **+16 =31 −4 in 51 games,
++83 ± 62 Elo**.
+
+## Roadmap
 
 Done: alpha-beta, quiescence, iterative deepening, transposition table, move
 ordering, PeSTO evaluation kept incrementally, adaptive time management, legal move
 generation without make/unmake filtering, principal variation search, null move
 pruning, late move reductions, aspiration windows, Lazy SMP, static exchange
 evaluation, reverse futility pruning, futility and late move pruning, history
-kept between moves, and the table in quiescence, and an NNUE evaluation trained on the
-engine's own games (0.2.0).
+kept between moves, the table in quiescence, an NNUE evaluation trained on the
+engine's own games (0.2.0), and a bigger network, better move history, a clock
+fix and faster network code (0.3.0).
 
 Next, roughly in order of Elo per hour of work:
 
-1. **A bigger network, more data.** The first network has 128 hidden
-   units and saw 11.7M positions. Generating data with the network itself,
-   instead of the hand-written evaluation, and widening the hidden layer
-   are the usual next steps.
-2. **More cores.** Lazy SMP is implemented but idle on a two-core machine.
+1. **Correction history.** Remember how far the evaluation was from what the
+   search found in similar positions, and adjust for it.
+2. **A third network**, trained on games played by this version.
+3. **More cores.** Lazy SMP is implemented but idle on a two-core machine.
    Running the bot on a server with four or more real cores is the cheapest
    remaining Elo, and needs no code at all — just `Threads` set higher.
 

@@ -2,7 +2,7 @@
 
 use crate::attacks;
 use crate::bitboard::{Bitboard, EMPTY};
-#[cfg(feature = "incremental-eval")]
+#[cfg(all(feature = "incremental-eval", not(feature = "nnue")))]
 use crate::eval;
 use crate::types::*;
 use std::sync::OnceLock;
@@ -98,13 +98,14 @@ pub struct Position {
     history: Vec<Undo>,
     /// Running PeSTO totals, kept in step by `put_piece` and `remove_piece`.
     /// Because every board change goes through those two, make and unmake
-    /// keep these correct for free.
+    /// keep these correct for free. Only the hand-written evaluation reads
+    /// them, so with the network built in they are not kept up to date.
     mg: [i32; Color::COUNT],
     eg: [i32; Color::COUNT],
     phase: i32,
-    /// The network's first layer, kept in step the same way.
+    /// The network's first layer, here and at every position leading here.
     #[cfg(feature = "nnue")]
-    acc: crate::nnue::Accumulator,
+    acc: crate::nnue::AccumulatorStack,
 }
 
 pub const STARTPOS_FEN: &str = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
@@ -126,7 +127,7 @@ impl Position {
             eg: [0; Color::COUNT],
             phase: 0,
             #[cfg(feature = "nnue")]
-            acc: crate::nnue::Accumulator::new(),
+            acc: crate::nnue::AccumulatorStack::new(),
         }
     }
 
@@ -205,6 +206,11 @@ impl Position {
         }
 
         pos.hash = pos.compute_hash();
+        #[cfg(feature = "nnue")]
+        {
+            let acc = crate::nnue::Accumulator::refresh(&pos);
+            pos.acc.reset(acc);
+        }
         Ok(pos)
     }
 
@@ -335,8 +341,8 @@ impl Position {
     /// The network's first layer for this position, from both sides.
     #[cfg(feature = "nnue")]
     #[inline]
-    pub fn accumulator(&self) -> &crate::nnue::Accumulator {
-        &self.acc
+    pub fn accumulator(&self) -> std::cell::Ref<'_, crate::nnue::Accumulator> {
+        self.acc.current()
     }
 
     // -- board mutation -------------------------------------------------
@@ -348,15 +354,13 @@ impl Position {
         self.by_color[piece.color.index()].set(sq);
         self.hash ^= zobrist().pieces[piece.color.index()][piece.kind.index()][sq as usize];
 
-        #[cfg(feature = "incremental-eval")]
+        #[cfg(all(feature = "incremental-eval", not(feature = "nnue")))]
         {
             let (mg, eg, phase) = eval::piece_contribution(piece.color, piece.kind, sq);
             self.mg[piece.color.index()] += mg;
             self.eg[piece.color.index()] += eg;
             self.phase += phase;
         }
-        #[cfg(feature = "nnue")]
-        self.acc.add(piece, sq);
     }
 
     fn remove_piece(&mut self, sq: Square) -> Piece {
@@ -365,15 +369,13 @@ impl Position {
         self.by_color[piece.color.index()].clear(sq);
         self.hash ^= zobrist().pieces[piece.color.index()][piece.kind.index()][sq as usize];
 
-        #[cfg(feature = "incremental-eval")]
+        #[cfg(all(feature = "incremental-eval", not(feature = "nnue")))]
         {
             let (mg, eg, phase) = eval::piece_contribution(piece.color, piece.kind, sq);
             self.mg[piece.color.index()] -= mg;
             self.eg[piece.color.index()] -= eg;
             self.phase -= phase;
         }
-        #[cfg(feature = "nnue")]
-        self.acc.sub(piece, sq);
         piece
     }
 
@@ -537,6 +539,26 @@ impl Position {
             hash: self.hash,
         });
 
+        // Only note what changed. The network works it out if this position
+        // is ever scored; many are pruned or left before that.
+        #[cfg(feature = "nnue")]
+        {
+            let mut change = crate::nnue::Change::default();
+            change.sub(moving, from);
+            change.add(mv.promotion_piece().map_or(moving, |kind| Piece::new(us, kind)), to);
+            if let Some(piece) = captured {
+                let behind = if us == Color::White { to.wrapping_sub(8) } else { to + 8 };
+                change.sub(piece, if mv.is_en_passant() { behind } else { to });
+            }
+            if mv.is_castle() {
+                let rook = Piece::new(us, PieceType::Rook);
+                let (rook_from, rook_to) = Self::castle_rook_squares(us, mv.flag());
+                change.sub(rook, rook_from);
+                change.add(rook, rook_to);
+            }
+            self.acc.push(change);
+        }
+
         // The old en passant file leaves the hash whatever happens next.
         if self.ep != SQ_NONE {
             self.hash ^= z.ep_file[file_of(self.ep) as usize];
@@ -594,6 +616,8 @@ impl Position {
 
     pub fn unmake_move(&mut self, mv: Move) {
         let undo = self.history.pop().expect("no move to unmake");
+        #[cfg(feature = "nnue")]
+        self.acc.pop();
 
         self.side = self.side.flip();
         let us = self.side;

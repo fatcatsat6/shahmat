@@ -21,6 +21,15 @@
 //! two vector updates instead of thirty-two. Only the small output layer is
 //! computed from scratch at each evaluation.
 //!
+//! It is also lazy. Making a move only notes which columns change; the sums
+//! are done when a position is actually scored, and kept for its siblings.
+//! Unmaking a move just drops the last entry. See [`AccumulatorStack`].
+//!
+//! The inner loops are plain Rust, compiled twice: once for the processor the
+//! build is aimed at, and once for AVX2, which works on 16 numbers at a time.
+//! The right one is picked while running, so one executable is fast on a new
+//! processor and still runs on an old one. Both give the same answers.
+//!
 //! Everything is integer arithmetic. The weights are trained as floats and
 //! stored scaled: the first layer by `QA`, the output layer by `QB`. The
 //! layout and the scaling match what the `bullet` trainer writes for this
@@ -28,10 +37,11 @@
 
 use crate::position::Position;
 use crate::types::{Color, Piece, PieceType, Square};
+use std::cell::{Ref, RefCell};
 use std::sync::OnceLock;
 
 /// Neurons in the hidden layer, per side.
-pub const HIDDEN: usize = 128;
+pub const HIDDEN: usize = 256;
 pub const INPUTS: usize = 768;
 
 /// First-layer scale: a weight of 1.0 is stored as 255.
@@ -41,7 +51,12 @@ pub const QB: i32 = 64;
 /// Converts the network's output, a win-probability logit, to centipawns.
 pub const SCALE: i32 = 400;
 
+/// The largest output weight the fast forward pass can take: a clipped
+/// activation times this still fits in 16 bits.
+const MAX_FAST_WEIGHT: i16 = 128;
+
 /// The trained weights.
+#[repr(C, align(64))]
 pub struct Network {
     /// One column of `HIDDEN` weights per input.
     feature_weights: [[i16; HIDDEN]; INPUTS],
@@ -49,11 +64,14 @@ pub struct Network {
     /// Side to move's half first, then the opponent's.
     output_weights: [i16; 2 * HIDDEN],
     output_bias: i16,
+    /// Every output weight is within `MAX_FAST_WEIGHT`.
+    fast_output: bool,
 }
 
 /// The hidden layer before activation, from each side's point of view,
 /// indexed by colour.
 #[derive(Clone, PartialEq, Eq, Debug)]
+#[repr(align(64))]
 pub struct Accumulator {
     pub vals: [[i16; HIDDEN]; 2],
 }
@@ -90,8 +108,7 @@ impl Accumulator {
         acc
     }
 
-    #[inline]
-    pub fn add(&mut self, piece: Piece, sq: Square) {
+    fn add(&mut self, piece: Piece, sq: Square) {
         self.add_with(net(), piece, sq);
     }
 
@@ -104,22 +121,172 @@ impl Accumulator {
             }
         }
     }
-
-    #[inline]
-    pub fn sub(&mut self, piece: Piece, sq: Square) {
-        let net = net();
-        for persp in [Color::White, Color::Black] {
-            let column = &net.feature_weights[feature(persp, piece, sq)];
-            for (v, w) in self.vals[persp.index()].iter_mut().zip(column) {
-                *v = v.wrapping_sub(*w);
-            }
-        }
-    }
 }
 
 impl Default for Accumulator {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// The pieces a move takes off the board and puts on it, as input indices
+/// from both points of view. No move changes more than two of each.
+#[derive(Copy, Clone, Default)]
+pub struct Change {
+    subs: [[u16; 2]; 2],
+    adds: [[u16; 2]; 2],
+    sub_count: u8,
+    add_count: u8,
+}
+
+impl Change {
+    #[inline]
+    pub fn sub(&mut self, piece: Piece, sq: Square) {
+        self.subs[self.sub_count as usize] = Self::features(piece, sq);
+        self.sub_count += 1;
+    }
+
+    #[inline]
+    pub fn add(&mut self, piece: Piece, sq: Square) {
+        self.adds[self.add_count as usize] = Self::features(piece, sq);
+        self.add_count += 1;
+    }
+
+    #[inline]
+    fn features(piece: Piece, sq: Square) -> [u16; 2] {
+        [Color::White, Color::Black].map(|persp| feature(persp, piece, sq) as u16)
+    }
+}
+
+/// One position on the way to the current one.
+#[derive(Clone)]
+struct Entry {
+    acc: Accumulator,
+    /// What the move into this position changed.
+    change: Change,
+    /// `acc` has been worked out.
+    ready: bool,
+}
+
+/// The accumulator of the current position and of every one before it back
+/// to where the position was set up, each worked out only when needed.
+///
+/// Reading a score may fill in entries, though it changes nothing anyone can
+/// see, so the entries are in a `RefCell`.
+#[derive(Clone)]
+pub struct AccumulatorStack {
+    entries: RefCell<Vec<Entry>>,
+    /// Which entry is the current position. Those after it are left over
+    /// from moves since unmade, and will be written over.
+    top: usize,
+}
+
+impl AccumulatorStack {
+    pub fn new() -> Self {
+        let base = Entry { acc: Accumulator::new(), change: Change::default(), ready: true };
+        AccumulatorStack { entries: RefCell::new(vec![base]), top: 0 }
+    }
+
+    /// Start again from a position with this accumulator.
+    pub fn reset(&mut self, acc: Accumulator) {
+        self.top = 0;
+        self.entries.get_mut()[0] = Entry { acc, change: Change::default(), ready: true };
+    }
+
+    #[inline]
+    pub fn push(&mut self, change: Change) {
+        self.top += 1;
+        let entries = self.entries.get_mut();
+        if let Some(entry) = entries.get_mut(self.top) {
+            entry.change = change;
+            entry.ready = false;
+        } else {
+            let acc = Accumulator { vals: [[0; HIDDEN]; 2] };
+            entries.push(Entry { acc, change, ready: false });
+        }
+    }
+
+    #[inline]
+    pub fn pop(&mut self) {
+        self.top -= 1;
+    }
+
+    /// The current accumulator, first bringing it up to date from the last
+    /// position that was scored.
+    pub fn current(&self) -> Ref<'_, Accumulator> {
+        if !self.entries.borrow()[self.top].ready {
+            let mut entries = self.entries.borrow_mut();
+            // The first entry is always ready, so this stops there at worst.
+            let last_ready = entries[..self.top].iter().rposition(|e| e.ready).unwrap();
+            for i in last_ready..self.top {
+                let (before, after) = entries.split_at_mut(i + 1);
+                let next = &mut after[0];
+                apply(net(), &before[i].acc, &mut next.acc, &next.change);
+                next.ready = true;
+            }
+        }
+        Ref::map(self.entries.borrow(), |entries| &entries[self.top].acc)
+    }
+}
+
+/// Can this processor run the AVX2 versions? The answer is remembered by the
+/// standard library, so asking costs one load.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn has_avx2() -> bool {
+    std::arch::is_x86_feature_detected!("avx2")
+}
+
+/// `to` = `from` with a move's columns taken away and added.
+#[inline]
+fn apply(net: &Network, from: &Accumulator, to: &mut Accumulator, change: &Change) {
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2() {
+        // SAFETY: just checked that the processor has AVX2.
+        return unsafe { apply_avx2(net, from, to, change) };
+    }
+    apply_body(net, from, to, change)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn apply_avx2(net: &Network, from: &Accumulator, to: &mut Accumulator, change: &Change) {
+    apply_body(net, from, to, change)
+}
+
+#[inline(always)]
+fn apply_body(net: &Network, from: &Accumulator, to: &mut Accumulator, change: &Change) {
+    for persp in 0..2 {
+        let from = &from.vals[persp];
+        let to = &mut to.vals[persp];
+        let column = |f: &[u16; 2]| &net.feature_weights[f[persp] as usize];
+        let (s0, a0) = (column(&change.subs[0]), column(&change.adds[0]));
+        // One pass over the numbers whatever the move, rather than one for
+        // each piece that changed.
+        match (change.sub_count, change.add_count) {
+            (1, 1) => {
+                for i in 0..HIDDEN {
+                    to[i] = from[i].wrapping_sub(s0[i]).wrapping_add(a0[i]);
+                }
+            }
+            (2, 1) => {
+                let s1 = column(&change.subs[1]);
+                for i in 0..HIDDEN {
+                    to[i] = from[i].wrapping_sub(s0[i]).wrapping_sub(s1[i]).wrapping_add(a0[i]);
+                }
+            }
+            (2, 2) => {
+                let (s1, a1) = (column(&change.subs[1]), column(&change.adds[1]));
+                for i in 0..HIDDEN {
+                    to[i] = from[i]
+                        .wrapping_sub(s0[i])
+                        .wrapping_sub(s1[i])
+                        .wrapping_add(a0[i])
+                        .wrapping_add(a1[i]);
+                }
+            }
+            (subs, adds) => unreachable!("no move takes off {subs} pieces and adds {adds}"),
+        }
     }
 }
 
@@ -134,7 +301,7 @@ fn screlu(x: i16) -> i32 {
 /// The position's score in centipawns, from the side to move's point of
 /// view, the same convention as the hand-written evaluation.
 pub fn evaluate(pos: &Position) -> i32 {
-    forward(pos.accumulator(), pos.side_to_move()).clamp(-MAX_EVAL, MAX_EVAL)
+    forward(&pos.accumulator(), pos.side_to_move()).clamp(-MAX_EVAL, MAX_EVAL)
 }
 
 /// The largest score the network may return. The search reserves scores
@@ -167,21 +334,56 @@ fn forward_with(net: &Network, acc: &Accumulator, stm: Color) -> i32 {
     let them = &acc.vals[stm.flip().index()];
     let (w_us, w_them) = net.output_weights.split_at(HIDDEN);
 
-    // Each term is under 255^2 * 2^15, but 256 of them can pass 2^31, so
-    // the sum is kept in 64 bits.
-    let mut sum: i64 = 0;
-    for (v, w) in us.iter().zip(w_us) {
-        sum += (screlu(*v) * *w as i32) as i64;
-    }
-    for (v, w) in them.iter().zip(w_them) {
-        sum += (screlu(*v) * *w as i32) as i64;
-    }
+    let sum = if net.fast_output {
+        fast_half(us, w_us) as i64 + fast_half(them, w_them) as i64
+    } else {
+        wide_half(us, w_us) + wide_half(them, w_them)
+    };
 
     // The squared activations carry QA twice and the weights QB once; take
     // one QA off before adding the bias, which carries QA * QB, and the rest
     // off at the end.
     let out = sum / QA as i64 + net.output_bias as i64;
     (out * SCALE as i64 / (QA * QB) as i64) as i32
+}
+
+/// One side's part of the output sum, for weights of any size. Each term is
+/// under 255^2 * 2^15, but enough of them pass 2^31, so it adds in 64 bits.
+fn wide_half(vals: &[i16; HIDDEN], weights: &[i16]) -> i64 {
+    vals.iter().zip(weights).map(|(&v, &w)| (screlu(v) * w as i32) as i64).sum()
+}
+
+/// The same sum, for weights within `MAX_FAST_WEIGHT`.
+#[inline]
+fn fast_half(vals: &[i16; HIDDEN], weights: &[i16]) -> i32 {
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2() {
+        // SAFETY: just checked that the processor has AVX2.
+        return unsafe { fast_half_avx2(vals, weights) };
+    }
+    fast_half_body(vals, weights)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn fast_half_avx2(vals: &[i16; HIDDEN], weights: &[i16]) -> i32 {
+    fast_half_body(vals, weights)
+}
+
+// The whole sum must fit in 32 bits even if every term is as big as it gets.
+const _: () = assert!(HIDDEN as i64 * (QA * QA) as i64 * (MAX_FAST_WEIGHT as i64) < i32::MAX as i64);
+
+/// v * v * w, done as (v * w) * v. The clipped v is at most 255 and w at most
+/// 128, so v * w fits in 16 bits, and the processor has one instruction that
+/// multiplies 16-bit numbers and adds the products in pairs.
+#[inline(always)]
+fn fast_half_body(vals: &[i16; HIDDEN], weights: &[i16]) -> i32 {
+    let mut sum = 0i32;
+    for (&v, &w) in vals.iter().zip(weights) {
+        let v = v.clamp(0, QA as i16);
+        sum = sum.wrapping_add(v.wrapping_mul(w) as i32 * v as i32);
+    }
+    sum
 }
 
 impl Network {
@@ -201,7 +403,14 @@ impl Network {
         net.feature_bias.iter_mut().for_each(|b| *b = vals.next().unwrap());
         net.output_weights.iter_mut().for_each(|w| *w = vals.next().unwrap());
         net.output_bias = vals.next().unwrap();
+        net.check_output();
         Ok(net)
+    }
+
+    /// See whether the output weights are small enough for the fast sum.
+    fn check_output(&mut self) {
+        let max = MAX_FAST_WEIGHT as u16;
+        self.fast_output = self.output_weights.iter().all(|w| w.unsigned_abs() <= max);
     }
 
     /// The file `from_bytes` reads.
@@ -235,15 +444,16 @@ impl Network {
             *w = q(x, QB);
         }
         net.output_bias = q(b2, QA * QB);
+        net.check_output();
         net
     }
 
     fn zeroed() -> Box<Network> {
-        // Allocated zeroed on the heap: the first layer alone is 192 KB,
+        // Allocated zeroed on the heap: the first layer alone is 384 KB,
         // too big to build on the stack and move.
         //
-        // SAFETY: every field is an integer or an array of integers, for
-        // which all-zero bits are a valid value.
+        // SAFETY: every field is an integer, an array of integers or a bool,
+        // for which all-zero bits are a valid value.
         unsafe { Box::<Network>::new_zeroed().assume_init() }
     }
 
@@ -344,6 +554,61 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Positions that are never scored on the way down must not matter: the
+    /// accumulator has to catch up over any number of moves, forwards and
+    /// after going back and down another line.
+    #[test]
+    fn skipped_positions_catch_up() {
+        let mut seed = 99u64;
+        let mut rand = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n
+        };
+        for fen in FENS {
+            let mut pos = Position::from_fen(fen).unwrap();
+            let mut played = Vec::new();
+            for step in 0..3000 {
+                let moves = generate_legal(&pos);
+                if moves.is_empty() || played.len() > 60 || (!played.is_empty() && rand(3) == 0) {
+                    pos.unmake_move(played.pop().expect("a move to take back"));
+                } else {
+                    let mv = moves[rand(moves.len())];
+                    pos.make_move(mv);
+                    played.push(mv);
+                }
+                if rand(5) == 0 {
+                    assert_eq!(*pos.accumulator(), Accumulator::refresh(&pos), "step {step}, {fen}");
+                }
+            }
+        }
+    }
+
+    /// Every version of the output sum must give the same answer, up to the
+    /// largest values each can meet, on this processor and on older ones.
+    #[test]
+    fn fast_and_wide_sums_agree() {
+        let mut seed = 5u64;
+        let mut rand = |range: i32| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((seed >> 33) as i32).rem_euclid(2 * range + 1) - range
+        };
+        let max = MAX_FAST_WEIGHT as i32;
+        for round in 0..200 {
+            let mut vals = [0i16; HIDDEN];
+            let mut weights = [0i16; HIDDEN];
+            vals.iter_mut().for_each(|v| *v = rand(if round % 2 == 0 { 400 } else { 32_000 }) as i16);
+            weights.iter_mut().for_each(|w| *w = rand(max) as i16);
+            if round < 2 {
+                vals = [i16::MAX; HIDDEN];
+                weights = [if round == 0 { max } else { -max } as i16; HIDDEN];
+            }
+            let wide = wide_half(&vals, &weights);
+            assert_eq!(fast_half(&vals, &weights) as i64, wide);
+            assert_eq!(fast_half_body(&vals, &weights) as i64, wide);
+        }
+        assert!(net().fast_output, "the built-in network should get the fast sum");
     }
 
     /// Flip the board top to bottom, swap the colours and the side to move:

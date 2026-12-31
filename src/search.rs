@@ -56,12 +56,15 @@ const TT_MOVE: i32 = 1_000_000;
 const GOOD_CAPTURE: i32 = 200_000;
 const PROMOTION: i32 = 150_000;
 const KILLER: i32 = 100_000;
-/// Quiet moves score their history, 0 up to this.
+/// How far from zero one history table's entries can go.
 ///
 /// It used to be capped at 2^20, over a million, which is more than the
 /// table move itself scores. A quiet move that had caused enough cutoffs
 /// could then be tried ahead of the table move and every capture.
-const HISTORY_MAX: i32 = 50_000;
+///
+/// Two tables are added together to order a quiet move, each within this
+/// either way, so the sum stays below the killers and above losing captures.
+const HISTORY_MAX: i32 = 16_384;
 /// Captures that lose material by SEE, plus MVV-LVA: after every quiet move.
 const BAD_CAPTURE: i32 = -100_000;
 
@@ -295,6 +298,17 @@ const STABILITY_SCALE: [f32; 6] = [2.0, 1.5, 1.2, 1.0, 0.9, 0.8];
 const SCORE_DROP_FULL: i32 = 80;
 const SCORE_DROP_MAX_SCALE: f32 = 1.5;
 
+/// The soft limit, as a share of the time meant for the move.
+///
+/// The soft limit is only checked between iterations, and the iteration
+/// running when it passes is allowed to finish, so a move takes longer than
+/// the limit says. Over 169 games on Lichess the typical move took 1.33
+/// times its share. That emptied the clock early: the bot finished with 5%
+/// of its time left where its opponents had 34%, and was under five seconds
+/// in more than half the games. Stopping at 0.7 makes a typical move take
+/// about the share it was given.
+const SOFT_SHARE: f32 = 0.7;
+
 impl Limits {
     /// How long to think about this move, or `None` for no limit.
     pub fn time_budget(&self) -> Option<TimeBudget> {
@@ -326,7 +340,7 @@ impl Limits {
         // refilled, so most of it may be used.
         let cap = usable.mul_f32(if moves_to_go <= 2 { 0.9 } else { 0.5 });
         let hard = (base * 4).min(cap).max(Duration::from_millis(5));
-        let soft = base.min(hard);
+        let soft = base.mul_f32(SOFT_SHARE).min(hard);
         Some(TimeBudget { soft, hard, adaptive: true })
     }
 
@@ -357,11 +371,81 @@ pub struct Search {
     /// still good on this one, since the position has barely changed. These
     /// used to be thrown away with the worker after every search, so each
     /// move started its ordering from nothing.
-    histories: Vec<Box<History>>,
+    histories: Vec<History>,
 }
 
-/// Cutoff counts by from- and to-square.
-type History = [[i32; 64]; 64];
+/// A (colour, piece type, square) triple, as an index: which piece just
+/// moved, and where to.
+const PIECE_TO: usize = 2 * 6 * 64;
+
+/// What one thread has learned about which quiet moves are good.
+///
+/// Both tables rise when a quiet move causes a cutoff, and fall for every
+/// quiet move that was searched before it and did not. The falling half
+/// matters as much as the rising half: without it, a move that is tried
+/// often and nearly always fails still climbs past one that is rarely tried
+/// but works.
+#[derive(Clone)]
+struct History {
+    /// By side to move, from-square and to-square.
+    quiet: Box<[[[i32; 64]; 64]; 2]>,
+    /// By the opponent's last move and the reply to it, `PIECE_TO` each. A
+    /// move is often good because of what was just played: recapturing,
+    /// blocking, stepping away from a threat.
+    reply: Vec<i16>,
+}
+
+impl History {
+    fn new() -> Self {
+        History { quiet: Box::new([[[0; 64]; 64]; 2]), reply: vec![0; PIECE_TO * PIECE_TO] }
+    }
+
+    /// Halve everything, between one move of the game and the next.
+    fn fade(&mut self) {
+        self.quiet.iter_mut().flatten().flatten().for_each(|h| *h /= 2);
+        self.reply.iter_mut().for_each(|h| *h /= 2);
+    }
+
+    /// The ordering score of a quiet move. `played` is the move's own
+    /// `piece_to`, `last` the opponent's, if they did not pass.
+    #[inline]
+    fn score(&self, side: usize, mv: Move, played: usize, last: Option<usize>) -> i32 {
+        let quiet = self.quiet[side][mv.from() as usize][mv.to() as usize];
+        quiet + last.map_or(0, |l| self.reply[l * PIECE_TO + played] as i32)
+    }
+
+    /// Move a quiet move's entries by `bonus`, which may be negative.
+    fn update(&mut self, side: usize, mv: Move, played: usize, last: Option<usize>, bonus: i32) {
+        let quiet = &mut self.quiet[side][mv.from() as usize][mv.to() as usize];
+        *quiet = nudge(*quiet, bonus);
+        if let Some(l) = last {
+            let reply = &mut self.reply[l * PIECE_TO + played];
+            *reply = nudge(*reply as i32, bonus) as i16;
+        }
+    }
+}
+
+/// Move a history value towards `HISTORY_MAX` or its negative. The closer it
+/// already is, the smaller the step, so it can never pass the limit, and
+/// old evidence fades as new evidence arrives.
+#[inline]
+fn nudge(value: i32, bonus: i32) -> i32 {
+    value + bonus - value * bonus.abs() / HISTORY_MAX
+}
+
+/// How much a cutoff at this depth is worth. Deeper searches are better
+/// evidence, up to a point.
+#[inline]
+fn history_bonus(depth: i32) -> i32 {
+    (150 * depth - 50).clamp(50, 1_500)
+}
+
+/// Which piece `mv` moves and where to, as one index. Call before making it.
+#[inline]
+fn piece_to(pos: &Position, mv: Move) -> usize {
+    let piece = pos.piece_at(mv.from()).expect("a legal move moves a piece");
+    (piece.color.index() * 6 + piece.kind.index()) * 64 + mv.to() as usize
+}
 
 impl Search {
     pub fn new(hash_mb: usize) -> Self {
@@ -442,14 +526,8 @@ impl Search {
         // One history per thread. Halve what was learned last move, so it
         // still guides the ordering but fresh cutoffs soon outweigh it.
         let mut histories = std::mem::take(&mut self.histories);
-        histories.resize_with(threads, || Box::new([[0; 64]; 64]));
-        for history in &mut histories {
-            for row in history.iter_mut() {
-                for h in row.iter_mut() {
-                    *h /= 2;
-                }
-            }
-        }
+        histories.resize_with(threads, History::new);
+        histories.iter_mut().for_each(History::fade);
         let mut histories = histories.into_iter();
         let main_history = histories.next().expect("at least one thread");
 
@@ -475,7 +553,7 @@ impl Search {
             let mut returned = vec![main.history];
             for handle in helpers {
                 // A helper that panicked loses its history and nothing else.
-                returned.push(handle.join().unwrap_or_else(|_| Box::new([[0; 64]; 64])));
+                returned.push(handle.join().unwrap_or_else(|_| History::new()));
             }
             (best, returned)
         });
@@ -491,7 +569,10 @@ struct Worker<'a> {
     /// Indexed by distance from the root, so they mean nothing once the
     /// game has moved on, and start empty every search.
     killers: [[Move; 2]; MAX_PLY],
-    history: Box<History>,
+    history: History,
+    /// The move played at each ply of the line being searched, as a
+    /// `piece_to` index. `None` where a side passed.
+    played: [Option<usize>; MAX_PLY],
     nodes: u64,
     reported: u64,
     deadline: Option<Instant>,
@@ -507,12 +588,13 @@ impl<'a> Worker<'a> {
         shared: &'a Shared,
         is_main: bool,
         deadline: Option<Instant>,
-        history: Box<History>,
+        history: History,
     ) -> Self {
         Worker {
             shared,
             killers: [[Move::null(); 2]; MAX_PLY],
             history,
+            played: [None; MAX_PLY],
             nodes: 0,
             reported: 0,
             deadline,
@@ -826,6 +908,7 @@ impl<'a> Worker<'a> {
         if !is_pv && !in_check && depth >= 3 && pos.has_non_pawn_material(pos.side_to_move()) {
             // Search the free move far shallower; the point is a cheap refutation.
             let reduction = 2 + depth / 6;
+            self.played[ply] = None;
             pos.make_null_move();
             let score = -self.negamax(pos, depth - 1 - reduction, -beta, -beta + 1, ply + 1);
             pos.unmake_null_move();
@@ -850,6 +933,12 @@ impl<'a> Worker<'a> {
         let original_alpha = alpha;
         let mut best_score = -INFINITY;
         let mut best_move = Move::null();
+        let side = pos.side_to_move().index();
+        let last = self.last_played(ply);
+        // The quiet moves searched so far, to mark down if a later one is
+        // the one that works. Past 64 the rest go unmarked.
+        let mut tried = [(Move::null(), 0usize); 64];
+        let mut tried_count = 0;
 
         for (i, &mv) in moves.iter().enumerate() {
             let is_quiet = !mv.is_capture() && !mv.is_promotion();
@@ -877,6 +966,7 @@ impl<'a> Worker<'a> {
                 && ((depth <= FUTILITY_MAX_DEPTH && static_eval + FUTILITY_MARGIN * depth <= alpha)
                     || (depth <= LMP_MAX_DEPTH && i >= lmp_limit(depth)));
 
+            let played = piece_to(pos, mv);
             pos.make_move(mv);
             let gives_check = pos.in_check();
 
@@ -886,6 +976,7 @@ impl<'a> Worker<'a> {
                 pos.unmake_move(mv);
                 continue;
             }
+            self.played[ply] = Some(played);
 
             // Principal variation search. Move ordering has already put the
             // most likely best move first, so assume it is: search it with
@@ -956,10 +1047,17 @@ impl<'a> Worker<'a> {
                 // Remember it so siblings try it first next time.
                 if !mv.is_capture() && !mv.is_promotion() {
                     self.store_killer(mv, ply);
-                    let h = &mut self.history[mv.from() as usize][mv.to() as usize];
-                    *h = (*h + depth * depth).min(HISTORY_MAX);
+                    let bonus = history_bonus(depth);
+                    self.history.update(side, mv, played, last, bonus);
+                    for &(failed, failed_to) in &tried[..tried_count] {
+                        self.history.update(side, failed, failed_to, last, -bonus);
+                    }
                 }
                 break;
+            }
+            if is_quiet && tried_count < tried.len() {
+                tried[tried_count] = (mv, played);
+                tried_count += 1;
             }
         }
 
@@ -1050,6 +1148,7 @@ impl<'a> Worker<'a> {
         self.order_moves(pos, &mut moves, tt_move, ply);
 
         for &mv in &moves {
+            self.played[ply] = Some(piece_to(pos, mv));
             pos.make_move(mv);
             let score = -self.quiescence(pos, -beta, -alpha, ply + 1);
             pos.unmake_move(mv);
@@ -1078,8 +1177,26 @@ impl<'a> Worker<'a> {
         self.killers[ply][0] = mv;
     }
 
+    /// The opponent's last move, if this is not the root and they moved.
+    #[inline]
+    fn last_played(&self, ply: usize) -> Option<usize> {
+        if ply == 0 { None } else { self.played[ply - 1] }
+    }
+
     fn order_moves(&self, pos: &Position, moves: &mut [Move], tt_move: Move, ply: usize) {
-        moves.sort_by_key(|&mv| std::cmp::Reverse(self.score_move(pos, mv, tt_move, ply)));
+        // Score each move once, up front. `sort_by_key` would work the score
+        // out again at every comparison, and a capture's needs a full static
+        // exchange evaluation. No position has more than 218 legal moves.
+        let mut scored = [(0i32, Move::null()); 256];
+        let scored = &mut scored[..moves.len()];
+        for (slot, &mv) in scored.iter_mut().zip(moves.iter()) {
+            *slot = (self.score_move(pos, mv, tt_move, ply), mv);
+        }
+        // Stable, so equal moves stay in the order they were generated.
+        scored.sort_by_key(|&(score, _)| std::cmp::Reverse(score));
+        for (mv, &(_, sorted)) in moves.iter_mut().zip(scored.iter()) {
+            *mv = sorted;
+        }
     }
 
     fn score_move(&self, pos: &Position, mv: Move, tt_move: Move, ply: usize) -> i32 {
@@ -1123,7 +1240,8 @@ impl<'a> Worker<'a> {
             }
         }
 
-        self.history[mv.from() as usize][mv.to() as usize]
+        let side = pos.side_to_move().index();
+        self.history.score(side, mv, piece_to(pos, mv), self.last_played(ply))
     }
 }
 
@@ -1146,7 +1264,7 @@ mod tests {
     /// A single worker on a private table, for testing the search itself
     /// rather than the threading around it.
     fn lone_worker(shared: &Shared) -> Worker<'_> {
-        Worker::new(shared, true, None, Box::new([[0; 64]; 64]))
+        Worker::new(shared, true, None, History::new())
     }
 
     fn fresh_shared() -> Shared {
@@ -1222,7 +1340,9 @@ mod tests {
         let limits = Limits { depth: Some(6), infinite: true, ..Default::default() };
         search.think(&mut pos, &limits);
         let total = |s: &Search| -> i64 {
-            s.histories[0].iter().flatten().map(|&h| h as i64).sum()
+            let h = &s.histories[0];
+            h.quiet.iter().flatten().flatten().map(|&h| h.abs() as i64).sum::<i64>()
+                + h.reply.iter().map(|&h| h.unsigned_abs() as i64).sum::<i64>()
         };
         let after_first = total(&search);
         assert!(after_first > 0, "a depth-6 search should record some cutoffs");
@@ -1235,6 +1355,38 @@ mod tests {
 
         search.new_game();
         assert!(search.histories.is_empty());
+    }
+
+    /// However often a move is rewarded or punished, its score must stay in
+    /// range: a history score past the killers would jump the queue, and one
+    /// past `i16` would wrap round.
+    #[test]
+    fn history_stays_within_its_limits() {
+        for sign in [1, -1] {
+            let mut h = 0;
+            for _ in 0..10_000 {
+                h = nudge(h, sign * history_bonus(60));
+                assert!(h.abs() <= HISTORY_MAX);
+            }
+            assert!(h * sign > HISTORY_MAX * 9 / 10);
+        }
+        assert!(2 * HISTORY_MAX < KILLER - 1_000 && -2 * HISTORY_MAX > BAD_CAPTURE + 20_000);
+    }
+
+    /// A move that works rises and one tried before it falls, but only as a
+    /// reply to the same last move, apart from the shared from-to table.
+    #[test]
+    fn replies_are_learned_per_last_move() {
+        let mut pos = Position::startpos();
+        let mv = generate_legal(&mut pos).into_iter().find(|m| m.to_uci() == "g1f3").unwrap();
+        let played = piece_to(&pos, mv);
+        let mut h = History::new();
+        h.update(0, mv, played, Some(5), 1_000);
+        assert_eq!(h.score(0, mv, played, Some(5)), 2_000);
+        assert_eq!(h.score(0, mv, played, Some(6)), 1_000);
+        assert_eq!(h.score(1, mv, played, None), 0);
+        h.update(0, mv, played, Some(5), -1_500);
+        assert!(h.score(0, mv, played, Some(5)) < 0);
     }
 
     #[test]
@@ -1350,8 +1502,9 @@ mod tests {
             ..Default::default()
         };
         let b = limits.time_budget().unwrap();
-        // 60 s over 30 moves, plus three quarters of the increment.
-        assert_eq!(b.soft, Duration::from_millis(2750));
+        // 60 s over 30 moves, plus three quarters of the increment, is 2750 ms
+        // for the move, and the soft limit is 0.7 of that.
+        assert!(b.soft.abs_diff(Duration::from_millis(1925)) < Duration::from_millis(1), "{:?}", b.soft);
         assert_eq!(b.hard, Duration::from_millis(11_000));
         assert!(b.adaptive);
 
